@@ -204,24 +204,20 @@ class SODUnlabeledSet(Dataset):
 
 
 class SODEvalSet(Dataset):
-    def __init__(self, root, split, norm_mean, norm_std):
+    def __init__(self, root, split, norm_mean, norm_std, image_size=None):
         self.root = root
         self.split = split
         self.files = list_paired_samples(root, split)
         self.input_dir, self.gt_dir, self.input_map, self.gt_map = _build_split_index(root, split)
-        self.tf = transforms.Compose(
-            [
-
-                transforms.ToTensor(),
-                transforms.Normalize(mean=norm_mean, std=norm_std),
-            ]
-        )
-        self.mask_tf = transforms.Compose(
-            [
-
-                transforms.ToTensor()
-            ]
-        )
+        tf_ops = []
+        if image_size is not None and int(image_size) > 0:
+            tf_ops.append(transforms.Resize((int(image_size), int(image_size)), InterpolationMode.BILINEAR))
+        tf_ops.extend([
+            transforms.ToTensor(),
+            transforms.Normalize(mean=norm_mean, std=norm_std),
+        ])
+        self.tf = transforms.Compose(tf_ops)
+        self.mask_tf = transforms.Compose([transforms.ToTensor()])
 
     def __len__(self):
         return len(self.files)
@@ -287,5 +283,6 @@ def make_loaders(cfg, labeled_files, unlabeled_files):
 
 
 def make_eval_loader(cfg, split_name):
-    dataset = SODEvalSet(cfg.data_root, split_name, list(cfg.norm_mean), list(cfg.norm_std))
-    return DataLoader(dataset,batch_size=1,shuffle=False,num_workers=4)
+    eval_size = int(cfg.image_size) if getattr(cfg, "eval_resize", True) else None
+    dataset = SODEvalSet(cfg.data_root, split_name, list(cfg.norm_mean), list(cfg.norm_std), image_size=eval_size)
+    return DataLoader(dataset, batch_size=1, shuffle=False, num_workers=cfg.num_workers)

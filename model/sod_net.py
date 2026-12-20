@@ -1,4 +1,4 @@
-import os
+import math
 import re
 
 import timm
@@ -16,176 +16,25 @@ class ConvBNReLU(nn.Sequential):
         )
 
 
-def _unwrap_checkpoint_state_dict(checkpoint):
-    if isinstance(checkpoint, dict):
-        for key in ("state_dict", "model", "net", "module"):
-            value = checkpoint.get(key)
-            if isinstance(value, dict):
-                return value
-    return checkpoint
-
-
-def _strip_prefixes_once(state_dict, prefixes):
-    cleaned = {}
-    for key, value in state_dict.items():
-        new_key = key
-        for prefix in prefixes:
-            if new_key.startswith(prefix):
-                new_key = new_key[len(prefix):]
-                break
-        cleaned[new_key] = value
-    return cleaned
-
-
-def _add_prefix_if_missing(state_dict, prefix):
-    remapped = {}
-    for key, value in state_dict.items():
-        new_key = key if key.startswith(prefix) else prefix + key
-        remapped[new_key] = value
-    return remapped
-
-
-def _remap_feature_list_stage_keys(state_dict):
-    remapped = {}
-    for key, value in state_dict.items():
-        new_key = re.sub(r"^stages\.(\d+)\.", r"stages_\1.", key)
-        remapped[new_key] = value
-    return remapped
-
-
-def _score_state_dict(candidate_state_dict, model_state_dict):
-    matched = 0
-    shape_matched = 0
-    for key, value in candidate_state_dict.items():
-        model_value = model_state_dict.get(key)
-        if model_value is None:
-            continue
-        matched += 1
-        if tuple(model_value.shape) == tuple(value.shape):
-            shape_matched += 1
-    return shape_matched, matched
-
-
-def _maybe_filter_pvt_checkpoint(state_dict, target_model, model_name):
-    if not str(model_name).startswith("pvt_v2"):
-        return state_dict
-    try:
-        from timm.models.pvt_v2 import checkpoint_filter_fn
-
-        filtered = checkpoint_filter_fn(state_dict, target_model)
-        if isinstance(filtered, dict):
-            return filtered
-    except Exception:
-        pass
-    return state_dict
-
-
-def _make_state_dict_candidates(raw_state_dict, target_model, model_name):
-    base_candidates = {
-        "raw": raw_state_dict,
-        "strip_common": _strip_prefixes_once(raw_state_dict, ("module.", "backbone.", "encoder.")),
-        "strip_common_and_model": _strip_prefixes_once(raw_state_dict, ("module.", "backbone.", "encoder.", "model.")),
-    }
-
-    candidates = {}
-    for name, state_dict in base_candidates.items():
-        candidates[name] = state_dict
-        candidates[f"{name}+model_prefix"] = _add_prefix_if_missing(state_dict, "model.")
-        candidates[f"{name}+feature_list_stage"] = _remap_feature_list_stage_keys(state_dict)
-        filtered_state_dict = _maybe_filter_pvt_checkpoint(state_dict, target_model, model_name)
-        candidates[f"{name}+filter"] = filtered_state_dict
-        candidates[f"{name}+filter+model_prefix"] = _add_prefix_if_missing(filtered_state_dict, "model.")
-        candidates[f"{name}+filter+feature_list_stage"] = _remap_feature_list_stage_keys(filtered_state_dict)
-
-    return candidates
-
-
-def _prepare_best_pretrained_state_dict(backbone, weight_path, model_name):
-    if not weight_path:
-        raise FileNotFoundError("No local pretrained path was provided for the encoder.")
-    if not os.path.isfile(weight_path):
-        raise FileNotFoundError(f"Local pretrained encoder weights not found: {weight_path}")
-
-    checkpoint = torch.load(weight_path, map_location="cpu")
-    raw_state_dict = _unwrap_checkpoint_state_dict(checkpoint)
-    if not isinstance(raw_state_dict, dict):
-        raise TypeError(f"Unsupported pretrained checkpoint format: {type(raw_state_dict)}")
-
-    target_model = getattr(backbone, "model", backbone)
-    model_state_dict = target_model.state_dict()
-    candidates = _make_state_dict_candidates(raw_state_dict, target_model, model_name)
-
-    best_name = None
-    best_candidate = None
-    best_score = (-1, -1)
-    for name, candidate_state_dict in candidates.items():
-        score = _score_state_dict(candidate_state_dict, model_state_dict)
-        if score > best_score:
-            best_score = score
-            best_name = name
-            best_candidate = candidate_state_dict
-
-    filtered_state_dict = {
-        key: value
-        for key, value in best_candidate.items()
-        if key in model_state_dict and tuple(model_state_dict[key].shape) == tuple(value.shape)
-    }
-
-    return {
-        "target_model": target_model,
-        "candidate_name": best_name,
-        "shape_matched": int(best_score[0]),
-        "name_matched": int(best_score[1]),
-        "filtered_state_dict": filtered_state_dict,
-        "model_key_count": len(model_state_dict),
-        "raw_key_count": len(raw_state_dict),
-    }
-
-
-def _load_local_pretrained_weights(backbone, weight_path, model_name):
-    load_info = _prepare_best_pretrained_state_dict(backbone, weight_path, model_name)
-    target_model = load_info["target_model"]
-    filtered_state_dict = load_info["filtered_state_dict"]
-    model_key_count = load_info["model_key_count"]
-    matched_count = len(filtered_state_dict)
-
-    if matched_count == 0:
-        raise RuntimeError(
-            "Failed to match any pretrained encoder weights. "
-            f"candidate={load_info['candidate_name']} raw_keys={load_info['raw_key_count']} model_keys={model_key_count}"
-        )
-
-    if matched_count < int(0.8 * model_key_count):
-        raise RuntimeError(
-            "Too few pretrained encoder weights matched the current backbone. "
-            f"candidate={load_info['candidate_name']} matched={matched_count}/{model_key_count} "
-            f"raw_keys={load_info['raw_key_count']}"
-        )
-
-    incompatible = target_model.load_state_dict(filtered_state_dict, strict=False)
-    missing_keys = list(getattr(incompatible, "missing_keys", []))
-    unexpected_keys = list(getattr(incompatible, "unexpected_keys", []))
-
-    print(
-        "[encoder] local pretrained load finished: "
-        f"candidate={load_info['candidate_name']} matched={matched_count}/{model_key_count} "
-        f"missing={len(missing_keys)} unexpected={len(unexpected_keys)}"
-    )
-
-
 class PVTEncoder(nn.Module):
-    def __init__(self, name, pretrained, pretrained_path=None):
+    def __init__(self, weights=None):
         super().__init__()
-        if timm is None:
-            raise ImportError("timm is required to use PVTv2 encoders. Please install it with `pip install timm`.")
-
-        self.backbone = timm.create_model(name, features_only=True, pretrained=False, out_indices=(0, 1, 2, 3))
-        if pretrained:
-            _load_local_pretrained_weights(self.backbone, pretrained_path, name)
-        self.out_channels = list(self.backbone.feature_info.channels())
+        self.backbone = timm.create_model(
+            "pvt_v2_b2", features_only=True, pretrained=False, out_indices=(0, 1, 2, 3)
+        )
+        if weights:
+            state = torch.load(weights, map_location="cpu", weights_only=True)
+            state = state.get("state_dict", state.get("model", state))
+            # timm features_only flattens the four encoder stages.
+            state = {
+                re.sub(r"^stages\.(\d+)\.", r"stages_\1.", k.removeprefix("module.")): v
+                for k, v in state.items() if not k.removeprefix("module.").startswith("head.")
+            }
+            self.backbone.load_state_dict(state, strict=True)
+        self.out_channels = self.backbone.feature_info.channels()
 
     def forward(self, x):
-        return list(self.backbone(x))
+        return self.backbone(x)
 
 
 class FPNDecoder(nn.Module):
@@ -201,6 +50,15 @@ class FPNDecoder(nn.Module):
             nn.Dropout2d(p=0.1),
         )
         self.head = nn.Conv2d(decoder_channels // 2, 2, kernel_size=1)
+        mid = decoder_channels // 2
+        self.evidence_head = nn.Sequential(
+            nn.Conv2d(mid, mid // 2, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(mid // 2),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(mid // 2, 1, kernel_size=1),
+        )
+        nn.init.zeros_(self.evidence_head[-1].weight)
+        nn.init.constant_(self.evidence_head[-1].bias, math.log(math.e ** 2 - 1.0))
 
     def forward(self, features, output_size):
         c2, c3, c4, c5 = features
@@ -226,85 +84,27 @@ class FPNDecoder(nn.Module):
         fused = self.fuse(fused)
         logits = self.head(fused)
         logits = F.interpolate(logits, size=output_size, mode="bilinear", align_corners=False)
-        evidence = F.softplus(logits)
-        alpha = evidence[:, 0:1, :, :] + 1.0
-        beta = evidence[:, 1:2, :, :] + 1.0
-        S = alpha + beta
-        pred = alpha / S
-        uncertainty = 2.0 / S
+
+        # Deterministic 2-class softmax foreground logit / probability
+        binary_logits = logits[:, 0:1, :, :] - logits[:, 1:2, :, :]
+        binary_probs = torch.sigmoid(binary_logits)
+
+        z_nu = F.interpolate(
+            self.evidence_head(fused.detach()), size=output_size,
+            mode="bilinear", align_corners=False,
+        ).float()
+        nu = F.softplus(z_nu)
         return {
-            "probs": pred,
-            "uncertainty": uncertainty,
-            "alpha": alpha,
-            "beta": beta,
+            "logits": binary_logits, "probs": binary_probs,
+            "nu": nu, "uncertainty": 1.0 / (1.0 + nu),
         }
 
 
-class MeanTeacherSODNet(nn.Module):
-    def __init__(self, encoder_name="pvt_v2_b2", encoder_pretrained=True, encoder_pretrained_path=None,
-                 decoder_channels=256):
+class UDMT(nn.Module):
+    def __init__(self, weights=None):
         super().__init__()
-        self.encoder = build_encoder(encoder_name, encoder_pretrained, encoder_pretrained_path)
-        self.decoder = FPNDecoder(self.encoder.out_channels, decoder_channels)
+        self.encoder = PVTEncoder(weights)
+        self.decoder = FPNDecoder(self.encoder.out_channels)
 
-    def forward(self, x, return_features=False):
-        features = self.encoder(x)
-        outputs = self.decoder(features, output_size=(x.shape[-2], x.shape[-1]))
-        if return_features:
-            outputs["encoder_features"] = features
-        return outputs
-
-
-def build_encoder(name, pretrained, pretrained_path=None):
-    if name.startswith("pvt_v2"):
-        return PVTEncoder(name, pretrained, pretrained_path)
-    raise ValueError(f"Unsupported encoder_name: {name}")
-
-
-def build_sod_model(cfg):
-    return MeanTeacherSODNet(
-        encoder_name=str(getattr(cfg, "encoder_name", "pvt_v2_b2")),
-        encoder_pretrained=bool(getattr(cfg, "encoder_pretrained", True)),
-        encoder_pretrained_path=getattr(cfg, "encoder_pretrained_path", None),
-        decoder_channels=int(getattr(cfg, "decoder_channels", 256)),
-    )
-
-
-def build_generator(cfg):
-    return build_sod_model(cfg)
-
-
-def get_saliency_logits(output):
-    if isinstance(output, dict):
-        if "logits" in output:
-            return output["logits"]
-        return torch.logit(output["probs"].clamp(min=1e-6, max=1.0 - 1e-6))
-    if isinstance(output, (tuple, list)):
-        return torch.logit(output[0].clamp(min=1e-6, max=1.0 - 1e-6))
-    return output
-
-
-def get_saliency_probs(output):
-    if isinstance(output, dict):
-        if "probs" in output:
-            return output["probs"]
-        return torch.sigmoid(output["logits"])
-    if isinstance(output, (tuple, list)):
-        return output[0]
-    return torch.sigmoid(output)
-
-
-def get_uncertainty_map(output):
-    if isinstance(output, dict):
-        return output.get("uncertainty", output.get("sigma"))
-    if isinstance(output, (tuple, list)) and len(output) > 1:
-        return output[1]
-    return None
-
-
-def get_beta_params(output):
-    if isinstance(output, dict):
-        return output["alpha"], output["beta"]
-    if isinstance(output, (tuple, list)) and len(output) > 3:
-        return output[2], output[3]
-    raise KeyError("The model output does not contain Beta parameters alpha and beta.")
+    def forward(self, x):
+        return self.decoder(self.encoder(x), x.shape[-2:])

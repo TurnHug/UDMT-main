@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pth
+*.pt
+.venv/
+runs/
+.DS_Store
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.pth.tar
+weights/
+checkpoints/
+predictions/

@@ -1,8 +1,6 @@
 import numpy as np
 from py_sod_metrics import MAE, Emeasure, Fmeasure, Smeasure
 
-HAS_PY_SOD_METRICS = True
-
 
 class RunningSODMetrics:
     """使用 py_sod_metrics 统一累计 SOD 核心指标。"""
